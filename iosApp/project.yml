@@ -1,0 +1,42 @@
+name: HikariaIOS
+options:
+  minimumXcodeGenVersion: "2.44.1"
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  SocketIO:
+    url: https://github.com/socketio/socket.io-client-swift.git
+    exactVersion: "16.1.1"
+targets:
+  HikariaIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - package: SocketIO
+        product: SocketIO
+    settings:
+      base:
+        PRODUCT_NAME: HikariaIOS
+        PRODUCT_BUNDLE_IDENTIFIER: im.yunluo7.hikaria.ios
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: Hikaria
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.social-networking
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+schemes:
+  HikariaIOS:
+    build:
+      targets:
+        HikariaIOS: all
+    run:
+      config: Debug
+    archive:
+      config: Release

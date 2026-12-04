@@ -1,0 +1,200 @@
+name: Build iOS/iPadOS Preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - feat/hikaria-ios
+    paths:
+      - iosApp/**
+      - .github/workflows/build-ios.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikaria-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    name: Build unsigned arm64 IPA
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install project generator and identify toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          if [[ "$(uname -m)" != arm64 ]]; then
+            echo 'The iOS preview requires an Apple Silicon runner.' >&2
+            exit 1
+          fi
+          generator="$RUNNER_TEMP/xcodegen-2.44.1"
+          mkdir -p "$generator"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$generator/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip
+          (cd "$generator"; printf '%s  %s\n' \
+            'a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73' \
+            'xcodegen.zip' | shasum -a 256 -c)
+          unzip -q "$generator/xcodegen.zip" -d "$generator"
+          generator_bin="$generator/xcodegen/bin"
+          test -x "$generator_bin/xcodegen"
+          export PATH="$generator_bin:$PATH"
+          printf '%s\n' "$generator_bin" >> "$GITHUB_PATH"
+          toolchain="$(
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcodegen --version
+          )"
+          printf '%s\n' "$toolchain"
+          printf 'id=%s\n' "$(printf '%s' "$toolchain" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Xcode project
+        working-directory: iosApp
+        run: xcodegen generate --spec project.yml
+
+      - name: Cache SwiftPM source and artifacts
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .ios-build/SourcePackages
+          key: hikaria-ios-spm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('iosApp/project.yml') }}
+          restore-keys: |
+            hikaria-ios-spm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-
+
+      - name: Resolve and fingerprint Swift packages
+        id: packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project iosApp/HikariaIOS.xcodeproj \
+            -scheme HikariaIOS \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.ios-build/SourcePackages"
+          lock=iosApp/HikariaIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          test -s "$lock"
+          printf 'hash=%s\n' "$(shasum -a 256 "$lock" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Xcode build intermediates
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .ios-build/DerivedData/Build/Intermediates.noindex
+            .ios-build/DerivedData/Build/Products
+            .ios-build/DerivedData/ModuleCache.noindex
+          key: hikaria-ios-dd-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('iosApp/project.yml') }}-${{ steps.packages.outputs.hash }}-${{ github.sha }}
+          restore-keys: |
+            hikaria-ios-dd-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('iosApp/project.yml') }}-${{ steps.packages.outputs.hash }}-
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          # Keep the build database and dependency products, but package only a
+          # fresh app bundle from this build, never the cached app bundle.
+          rm -rf -- "$GITHUB_WORKSPACE/.ios-build/DerivedData/Build/Products/Release-iphoneos/HikariaIOS.app"
+          xcodebuild build \
+            -project iosApp/HikariaIOS.xcodeproj \
+            -scheme HikariaIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.ios-build/DerivedData" \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.ios-build/SourcePackages" \
+            -disableAutomaticPackageResolution \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+
+      - name: Verify, package and checksum IPA
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "$RUNNER_TEMP/hikaria-ipa.XXXXXX")"
+          trap 'rm -rf -- "$staging"' EXIT
+          mkdir -p "$staging/Payload" "$GITHUB_WORKSPACE/dist/ios"
+          app="$staging/Payload/HikariaIOS.app"
+          ditto "$GITHUB_WORKSPACE/.ios-build/DerivedData/Build/Products/Release-iphoneos/HikariaIOS.app" "$app"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
+          test -x "$app/$executable"
+          test "$(xcrun lipo -archs "$app/$executable")" = arm64
+          python3 - "$app/Info.plist" <<'PY'
+          import plistlib
+          import sys
+          with open(sys.argv[1], 'rb') as f:
+              info = plistlib.load(f)
+          assert set(info['UIDeviceFamily']) == {1, 2}, 'Expected iPhone and iPad'
+          assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS'], 'Expected device SDK'
+          assert info['MinimumOSVersion'].split('.')[:2] == ['17', '0'], 'Expected iOS 17.0'
+          PY
+          # Apple Silicon's linker can attach an ad-hoc signature. Remove it
+          # from the staged app and fail if any signing artifacts remain.
+          if codesign --display "$app/$executable" >/dev/null 2>&1; then
+            codesign --remove-signature "$app/$executable"
+          fi
+          if codesign --display "$app" >/dev/null 2>&1 || \
+            [[ -n "$(find "$app" \( -name _CodeSignature -o -name embedded.mobileprovision \) -print -quit)" ]]; then
+            echo 'Refusing to publish a signed app.' >&2
+            exit 1
+          fi
+
+          cd "$GITHUB_WORKSPACE/dist/ios"
+          ipa="Hikaria-iOS-unsigned-${GITHUB_SHA:0:12}.ipa"
+          ditto -c -k --keepParent "$staging/Payload" "$ipa"
+          unzip -tq "$ipa"
+          unzip -Z -1 "$ipa" > "$staging/files.txt"
+          grep -Fx "Payload/HikariaIOS.app/$executable" "$staging/files.txt"
+          shasum -a 256 "$ipa" > "$ipa.sha256"
+          shasum -a 256 -c "$ipa.sha256"
+
+      - name: Upload unsigned IPA and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hikaria-ios-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/ios/*.ipa
+            dist/ios/*.ipa.sha256
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-ios:
+    name: Publish dedicated iOS prerelease
+    if: >-
+      github.repository == 'Chr0n0stasis/Hikaria' && (github.ref == 'refs/heads/main'
+      || github.ref == 'refs/heads/feat/hikaria-ios')
+    needs: build-ios
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hikaria-ios-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/ios
+
+      - name: Verify assets and create prerelease
+        working-directory: dist/ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ipa="Hikaria-iOS-unsigned-${GITHUB_SHA:0:12}.ipa"
+          test -s "$ipa"
+          test -s "$ipa.sha256"
+          sha256sum --check "$ipa.sha256"
+          tag="ios-preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$ipa" "$ipa.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Hikaria iOS/iPadOS preview ${GITHUB_SHA:0:12}" \
+            --prerelease --latest=false \
+            --notes "Unsigned iPhone/iPad device build (arm64, iOS/iPadOS 17+). Sign it before installing. SHA-256 is provided as a separate asset. Commit: $GITHUB_SHA."
